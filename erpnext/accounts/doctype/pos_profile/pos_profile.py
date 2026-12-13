@@ -6,11 +6,12 @@ import frappe
 from frappe import _, msgprint
 from frappe.core.doctype.user_permission.user_permission import get_permitted_documents
 from frappe.model.document import Document
-from frappe.utils import get_link_to_form, now
+from frappe.utils import get_link_to_form, get_user_display_id, now
 
 from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import (
 	get_checks_for_pl_and_bs_accounts,
 )
+from erpnext.setup.doctype.terms_and_conditions.terms_and_conditions import validate_terms_and_conditions
 
 
 class POSProfile(Document):
@@ -77,9 +78,11 @@ class POSProfile(Document):
 	# end: auto-generated types
 
 	def validate(self):
+		validate_terms_and_conditions(self.get("tc_name"), "selling")
 		self.validate_disabled()
 		self.validate_default_profile()
 		self.validate_all_link_fields()
+		self.validate_write_off_settings()
 		self.validate_duplicate_groups()
 		self.validate_payment_methods()
 		self.validate_accounting_dimensions()
@@ -119,6 +122,9 @@ class POSProfile(Document):
 
 	def validate_default_profile(self):
 		for row in self.applicable_for_users:
+			if not row.user:
+				continue
+
 			pfu = frappe.qb.DocType("POS Profile User")
 			pf = frappe.qb.DocType("POS Profile")
 			res = (
@@ -139,7 +145,7 @@ class POSProfile(Document):
 			if row.default and res:
 				msgprint(
 					_("Already set default in pos profile {0} for user {1}, kindly disabled default").format(
-						res[0][0], row.user
+						res[0][0], get_user_display_id(row.user)
 					),
 					raise_exception=1,
 				)
@@ -147,7 +153,7 @@ class POSProfile(Document):
 				msgprint(
 					_(
 						"User {0} doesn't have any default POS Profile. Check Default at Row {1} for this User."
-					).format(row.user, row.idx)
+					).format(get_user_display_id(row.user), row.idx)
 				)
 
 	def validate_all_link_fields(self):
@@ -163,6 +169,25 @@ class POSProfile(Document):
 					{"doctype": link_dt, "company": self.company, "name": link_dn}
 				):
 					frappe.throw(_("{0} does not belong to Company {1}").format(link_dn, self.company))
+
+	def validate_write_off_settings(self):
+		for fieldname, doctype in (
+			("write_off_account", "Account"),
+			("write_off_cost_center", "Cost Center"),
+		):
+			if not (value := self.get(fieldname)):
+				continue
+
+			company, is_group = frappe.db.get_value(doctype, value, ["company", "is_group"])
+			if company != self.company:
+				frappe.throw(_("{0} does not belong to Company {1}").format(value, self.company))
+			if is_group:
+				frappe.throw(_("{0} cannot be a group").format(_(self.meta.get_label(fieldname))))
+			if (
+				doctype == "Account"
+				and frappe.get_cached_value("Account", value, "report_type") != "Profit and Loss"
+			):
+				frappe.throw(_("Write Off Account must be a Profit and Loss account"))
 
 	def validate_duplicate_groups(self):
 		item_groups = [d.item_group for d in self.item_groups]

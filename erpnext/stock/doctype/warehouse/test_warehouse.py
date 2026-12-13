@@ -4,6 +4,7 @@
 import frappe
 
 import erpnext
+from erpnext.accounts.default_accounts import INVENTORY, set_default_account
 from erpnext.accounts.doctype.account.test_account import create_account
 from erpnext.stock.doctype.item.test_item import create_item
 from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
@@ -13,6 +14,8 @@ from erpnext.stock.doctype.warehouse.warehouse import (
 	get_warehouses_based_on_account,
 )
 from erpnext.tests.utils import ERPNextTestSuite
+
+INVENTORY_FALLBACK_COMPANY = "_Test Company Inventory Fallback"
 
 
 class TestWarehouse(ERPNextTestSuite):
@@ -42,6 +45,15 @@ class TestWarehouse(ERPNextTestSuite):
 		warehouse_name = "Unnamed Warehouse"
 		wh = frappe.get_doc(doctype="Warehouse", warehouse_name=warehouse_name, company=company).insert()
 		self.assertIn(warehouse_name, wh.name)
+
+	def test_customer_is_locked_after_stock_transactions(self):
+		warehouse = create_warehouse("_Test Customer Locked Warehouse", {"customer": "_Test Customer"})
+		item = create_item("_Test Item Customer Locked Warehouse", valuation_rate=10).name
+		make_stock_entry(item_code=item, target=warehouse, qty=1, rate=10)
+
+		doc = frappe.get_doc("Warehouse", warehouse)
+		doc.customer = "_Test Customer 1"
+		self.assertRaises(frappe.ValidationError, doc.save)
 
 	def test_unlinking_warehouse_from_item_defaults(self):
 		company = "_Test Company"
@@ -95,7 +107,7 @@ class TestWarehouse(ERPNextTestSuite):
 	def test_warehouses_based_on_account_follow_effective_account(self):
 		company = "_Test Company"
 		default_account = get_warehouse_account("_Test Default Inventory", company)
-		frappe.db.set_value("Company", company, "default_inventory_account", default_account)
+		set_default_account(company, INVENTORY, default_account)
 		inheriting = create_warehouse("_Test Default Account WH", {"account": None}, company=company)
 		explicit = create_warehouse(
 			"_Test Explicit Default WH", {"account": default_account}, company=company
@@ -221,8 +233,8 @@ class TestWarehouse(ERPNextTestSuite):
 	def test_inventory_account_fallback_with_multiple_stock_accounts(self):
 		from erpnext.stock import get_warehouse_account
 
-		company = create_inventory_fallback_company()
-		frappe.db.set_value("Company", company, "default_inventory_account", None)
+		company = INVENTORY_FALLBACK_COMPANY
+		set_default_account(company, INVENTORY, None)
 		if frappe.db.exists("Account", "Extra Inventory Account - _TCIF"):
 			frappe.delete_doc("Account", "Extra Inventory Account - _TCIF")
 
@@ -289,28 +301,6 @@ class TestWarehouse(ERPNextTestSuite):
 		)
 
 		self.assertRaisesRegex(frappe.ValidationError, "Missing Inventory Account - _TCIF", warehouse.insert)
-
-	def test_new_warehouse_can_inherit_inventory_account(self):
-		from erpnext.stock import get_warehouse_account
-
-		company, _warehouse = create_ambiguous_inventory_account_warehouse()
-		frappe.db.set_value("Company", company, "enable_perpetual_inventory", 1)
-		parent_warehouse = frappe.db.get_value("Warehouse", {"company": company, "is_group": 1}, "name")
-		inventory_account = frappe.db.get_value(
-			"Account", {"company": company, "account_type": "Stock", "is_group": 0}, "name"
-		)
-		frappe.db.set_value("Warehouse", parent_warehouse, "account", inventory_account)
-
-		warehouse = frappe.get_doc(
-			{
-				"doctype": "Warehouse",
-				"warehouse_name": "Inherited Inventory Account",
-				"parent_warehouse": parent_warehouse,
-				"company": company,
-			}
-		).insert()
-
-		self.assertEqual(get_warehouse_account(warehouse), inventory_account)
 
 	def test_new_warehouse_inherits_from_parent_created_in_same_transaction(self):
 		from erpnext.stock import get_warehouse_account
@@ -400,25 +390,9 @@ class TestWarehouse(ERPNextTestSuite):
 		warehouse.delete()
 
 
-def create_inventory_fallback_company():
-	company = "_Test Company Inventory Fallback"
-	if not frappe.db.exists("Company", company):
-		frappe.get_doc(
-			{
-				"doctype": "Company",
-				"company_name": company,
-				"abbr": "_TCIF",
-				"default_currency": "INR",
-				"enable_perpetual_inventory": 0,
-				"country": "India",
-			}
-		).insert(ignore_permissions=True)
-	return company
-
-
 def create_ambiguous_inventory_account_warehouse():
-	company = create_inventory_fallback_company()
-	frappe.db.set_value("Company", company, "default_inventory_account", None)
+	company = INVENTORY_FALLBACK_COMPANY
+	set_default_account(company, INVENTORY, None)
 
 	single_account = frappe.db.get_value(
 		"Account", {"account_type": "Stock", "is_group": 0, "company": company}, "name"

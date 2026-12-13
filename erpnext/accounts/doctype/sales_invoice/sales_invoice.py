@@ -12,7 +12,11 @@ from frappe.utils import cint, flt, formatdate, get_link_to_form
 from frappe.utils.data import comma_and
 
 import erpnext
-from erpnext.accounts.deferred_revenue import validate_service_stop_date
+from erpnext.accounts.default_accounts import WRITE_OFF, get_default_account
+from erpnext.accounts.deferred_revenue import (
+	validate_deferred_revenue_return_cancellation,
+	validate_service_stop_date,
+)
 from erpnext.accounts.doctype.loyalty_program.loyalty_program import validate_loyalty_points
 from erpnext.accounts.doctype.pricing_rule.utils import (
 	update_coupon_code_count,
@@ -24,6 +28,7 @@ from erpnext.accounts.doctype.repost_accounting_ledger.repost_accounting_ledger 
 )
 from erpnext.accounts.doctype.tax_withholding_entry.tax_withholding_entry import SalesTaxWithholding
 from erpnext.accounts.party import get_due_date, get_party_account
+from erpnext.accounts.services.taxes import validate_account_is_not_party_account
 from erpnext.accounts.utils import (
 	pre_submit_validation,
 	refresh_subscription_status,
@@ -34,6 +39,7 @@ from erpnext.controllers.selling_controller import SellingController
 from erpnext.setup.doctype.company.company import update_company_current_month_sales
 from erpnext.stock.doctype.delivery_note.services.billing_status import (
 	update_billed_amount_based_on_so,
+	update_billing_percentage_of_returns,
 )
 from erpnext.stock.utils import get_bin_qty_map
 
@@ -47,6 +53,7 @@ from .services.loyalty import LoyaltyService
 from .services.pos import (
 	PartialPaymentValidationError,
 	POSService,
+	check_mode_of_payment_permission,
 	get_all_mode_of_payments,
 	get_mode_of_payment_info,
 	get_mode_of_payments_info,
@@ -282,6 +289,9 @@ class SalesInvoice(SellingController):
 				"status_field": "billing_status",
 				"keyword": "Billed",
 				"overflow_type": "billing",
+				"billing_flag": "update_billed_amount_in_sales_order",
+				"extra_cond": """ and exists(select name from `tabSales Invoice`
+				where name=`tabSales Invoice Item`.parent and (is_return=0 or update_billed_amount_in_sales_order=1))""",
 			}
 		]
 		self.closed_source_links = [
@@ -301,7 +311,12 @@ class SalesInvoice(SellingController):
 			self.set_onload("apply_tds", tax_withholding_category or tax_withholding_group)
 
 	def validate(self):
+		# Only POS consolidation may mark an invoice as consolidated.
+		if not self.flags.is_consolidated:
+			self.is_consolidated = 0
+
 		self.validate_auto_set_posting_time()
+		self.unlink_rate_adjustment_from_orders()
 		super().validate()
 
 		self.is_subcontracted()
@@ -330,8 +345,8 @@ class SalesInvoice(SellingController):
 			self.doctype, self.customer, self.company, self.inter_company_invoice_reference
 		)
 
-		if self.coupon_code:
-			validate_coupon_code(self.coupon_code)
+		if self.coupon_code and self.counts_coupon_use():
+			validate_coupon_code(self.coupon_code, self.customer)
 
 		if cint(self.is_pos):
 			self.validate_pos()
@@ -376,6 +391,7 @@ class SalesInvoice(SellingController):
 					row.billing_amount = -abs(row.billing_amount)
 
 		self.validate_update_stock_for_pick_list_reference()
+		self.validate_against_pick_list_items()
 		self.set_serial_and_batch_bundle_from_pick_list()
 		self.update_packing_list()
 		TimesheetBillingService(self).set_billing_hours_and_amount()
@@ -392,6 +408,7 @@ class SalesInvoice(SellingController):
 
 		POSService(self).allow_write_off_only_on_pos()
 		self.reset_default_field_value("set_warehouse", "items", "warehouse")
+		self.reset_default_field_value("set_target_warehouse", "items", "target_warehouse")
 		self.validate_subcontracted_sales_order()
 		self.validate_scio_self_rm_qty()
 		pre_submit_validation(self, check_prev_docstatus=True, check_credit_limit=True)
@@ -427,6 +444,7 @@ class SalesInvoice(SellingController):
 	def validate_income_account(self):
 		for item in self.get("items"):
 			validate_account_head(item.idx, item.income_account, self.company, _("Income"))
+			validate_account_is_not_party_account(item.idx, item.income_account, _("Income"))
 
 	def before_save(self):
 		POSService(self).update_paid_amount()
@@ -434,14 +452,15 @@ class SalesInvoice(SellingController):
 
 	def before_submit(self):
 		self.add_remarks()
+		if cint(self.is_created_using_pos):
+			POSService(self).validate_mandatory_pos_fields()
 
 	def on_submit(self):
 		POSService(self).validate_pos_paid_amount()
 
-		if not self.auto_repeat:
-			frappe.get_cached_doc("Authorization Control").validate_approving_authority(
-				self.doctype, self.company, self.base_grand_total, self
-			)
+		frappe.get_cached_doc("Authorization Control").validate_approving_authority(
+			self.doctype, self.company, self.base_grand_total, self
+		)
 
 		self.check_prev_docstatus()
 
@@ -466,6 +485,8 @@ class SalesInvoice(SellingController):
 				self.make_bundle_using_old_serial_batch_fields(table_name)
 
 			self.validate_standalone_serial_nos_customer()
+			# reservations read the delivered serial and batch nos from the bundles
+			self.make_packed_item_bundles()
 			self.update_stock_reservation_entries()
 			self.update_stock_ledger()
 
@@ -473,6 +494,7 @@ class SalesInvoice(SellingController):
 		if not self.is_return:
 			FixedAssetService(self).process_asset_depreciation()
 
+		FixedAssetService(self).set_asset_disposal_values()
 		self.make_gl_entries()
 
 		if self.is_return:
@@ -482,12 +504,13 @@ class SalesInvoice(SellingController):
 		if self.update_stock == 1:
 			self.repost_future_sle_and_gle()
 			self.update_pick_list_status()
+			self.update_project_consumed_material_cost()
 
 		if not self.is_return:
-			self.update_billing_status_for_zero_amount_refdoc("Delivery Note")
 			self.update_billing_status_for_zero_amount_refdoc("Sales Order")
-			self.check_credit_limit()
-			self.check_overdue_billing_threshold()
+			if self.is_opening != "Yes":
+				self.check_credit_limit()
+				self.check_overdue_billing_threshold()
 
 		if cint(self.is_pos) != 1 and not self.is_return:
 			self.update_against_document_in_jv()
@@ -501,7 +524,7 @@ class SalesInvoice(SellingController):
 			self.update_project()
 		update_linked_doc(self.doctype, self.name, self.inter_company_invoice_reference)
 
-		if self.coupon_code:
+		if self.coupon_code and self.counts_coupon_use():
 			update_coupon_code_count(self.coupon_code, "used")
 
 		if (
@@ -522,11 +545,15 @@ class SalesInvoice(SellingController):
 		self.update_billed_qty_in_scio()
 
 		if self.is_return:
+			if self.return_against:
+				frappe.get_doc(self.doctype, self.return_against).set_status(update=True)
 			self.refresh_subscription_status()
 
 	def before_cancel(self):
+		validate_deferred_revenue_return_cancellation(self)
 		POSService(self).check_if_created_using_pos_and_pos_closing_entry_generated()
 		POSService(self).check_if_consolidated_invoice()
+		FixedAssetService(self).validate_return_cancellation()
 
 		super().before_cancel()
 		TimesheetBillingService(self).update_time_sheet(
@@ -549,7 +576,6 @@ class SalesInvoice(SellingController):
 		self.update_billing_status_in_dn()
 
 		if not self.is_return:
-			self.update_billing_status_for_zero_amount_refdoc("Delivery Note")
 			self.update_billing_status_for_zero_amount_refdoc("Sales Order")
 
 		SalesTaxWithholding(self).on_cancel()
@@ -564,10 +590,11 @@ class SalesInvoice(SellingController):
 			self.update_stock_reservation_entries()
 			self.repost_future_sle_and_gle()
 			self.update_pick_list_status()
+			self.update_project_consumed_material_cost()
 
 		self.db_set("status", "Cancelled")
 
-		if self.coupon_code:
+		if self.coupon_code and self.counts_coupon_use():
 			update_coupon_code_count(self.coupon_code, "cancelled")
 
 		if frappe.get_single_value("Selling Settings", "sales_update_frequency") == "Each Transaction":
@@ -612,6 +639,9 @@ class SalesInvoice(SellingController):
 			POSService(self).cancel_pos_invoice_credit_note_generated_during_sales_invoice_mode()
 
 		self.update_billed_qty_in_scio()
+		if self.is_return and self.return_against:
+			frappe.get_doc(self.doctype, self.return_against).set_status(update=True)
+
 		self.refresh_subscription_status()
 
 	def update_status_updater_args(self):
@@ -627,14 +657,15 @@ class SalesInvoice(SellingController):
 					"target_parent_field": "per_delivered",
 					"target_field": "delivered_qty",
 					"target_ref_field": "qty",
-					"source_field": "qty",
+					"source_field": "qty * conversion_factor",
+					"target_conversion_factor": "conversion_factor",
 					"join_field": "so_detail",
 					"percent_join_field": "sales_order",
 					"status_field": "delivery_status",
 					"keyword": "Delivered",
 					"exclude_field": "skip_delivery",
 					"second_source_dt": "Delivery Note Item",
-					"second_source_field": "qty",
+					"second_source_field": "qty * conversion_factor",
 					"second_join_field": "so_detail",
 					"overflow_type": "delivery",
 					"extra_cond": """ and exists(select name from `tabSales Invoice`
@@ -671,9 +702,10 @@ class SalesInvoice(SellingController):
 				"join_field": "so_detail",
 				"target_field": "returned_qty",
 				"target_parent_dt": "Sales Order",
-				"source_field": "-1 * qty",
+				"source_field": "-1 * qty * conversion_factor",
+				"target_conversion_factor": "conversion_factor",
 				"second_source_dt": "Delivery Note Item",
-				"second_source_field": "-1 * qty",
+				"second_source_field": "-1 * qty * conversion_factor",
 				"second_join_field": "so_detail",
 				"extra_cond": """ and exists (select name from `tabSales Invoice` where name=`tabSales Invoice Item`.parent and update_stock=1 and is_return=1)""",
 				"second_source_extra_cond": """ and exists (select name from `tabDelivery Note` where name=`tabDelivery Note Item`.parent and is_return=1)""",
@@ -681,13 +713,14 @@ class SalesInvoice(SellingController):
 		)
 
 	def check_credit_limit(self):
-		from erpnext.selling.doctype.customer.customer import check_credit_limit
+		from erpnext.selling.doctype.customer.customer import (
+			check_credit_limit,
+			is_sales_order_credit_check_bypassed,
+		)
 
 		validate_against_credit_limit = False
-		bypass_credit_limit_check_at_sales_order = frappe.db.get_value(
-			"Customer Credit Limit",
-			filters={"parent": self.customer, "parenttype": "Customer", "company": self.company},
-			fieldname=["bypass_credit_limit_check"],
+		bypass_credit_limit_check_at_sales_order = is_sales_order_credit_check_bypassed(
+			self.customer, self.company
 		)
 
 		if bypass_credit_limit_check_at_sales_order:
@@ -850,11 +883,20 @@ class SalesInvoice(SellingController):
 		if (
 			cint(frappe.get_single_value("Selling Settings", "maintain_same_sales_rate"))
 			and not self.is_return
-			and not self.is_internal_customer
 		):
 			self.validate_rate_with_reference_doc(
 				[["Sales Order", "sales_order", "so_detail"], ["Delivery Note", "delivery_note", "dn_detail"]]
 			)
+
+	def unlink_rate_adjustment_from_orders(self):
+		"""A rate adjustment re-prices billed rows, so it must not bill their orders or delivery notes again."""
+		if not self.is_debit_note or self.is_return:
+			return
+
+		self.set_po_nos(for_validate=True)
+		self.has_subcontracted = 0
+		for d in self.items:
+			d.sales_order = d.so_detail = d.delivery_note = d.dn_detail = d.scio_detail = None
 
 	def validate_closed_delivery_notes(self):
 		delivery_notes = {d.delivery_note for d in self.items if d.delivery_note}
@@ -931,11 +973,29 @@ class SalesInvoice(SellingController):
 				if frappe.get_value("Customer", self.customer, value[0]):
 					continue
 
+				no_dn_rows = self.get_rows_without_delivery_note() if key == "Delivery Note" else set()
+
 				for d in self.get("items"):
+					if d.so_detail in no_dn_rows:
+						continue
 					if d.item_code and not d.get(key.lower().replace(" ", "_")) and not self.get(value[1]):
 						msgprint(
 							_("{0} is mandatory for Item {1}").format(key, d.item_code), raise_exception=1
 						)
+
+	def get_rows_without_delivery_note(self):
+		"""Sales Order rows that never reach a Delivery Note: skip_delivery and drop-ship rows."""
+		so_details = [d.so_detail for d in self.get("items") if d.so_detail]
+		if not so_details:
+			return set()
+		return set(
+			frappe.get_all(
+				"Sales Order Item",
+				filters={"name": ("in", so_details)},
+				or_filters={"skip_delivery": 1, "delivered_by_supplier": 1},
+				pluck="name",
+			)
+		)
 
 	def validate_proj_cust(self):
 		"""check for does customer belong to same project as entered.."""
@@ -1025,7 +1085,7 @@ class SalesInvoice(SellingController):
 
 	def validate_write_off_account(self):
 		if flt(self.write_off_amount) and not self.write_off_account:
-			self.write_off_account = frappe.get_cached_value("Company", self.company, "write_off_account")
+			self.write_off_account = get_default_account(self.company, WRITE_OFF)
 
 		if flt(self.write_off_amount) and not self.write_off_account:
 			msgprint(_("Please enter Write Off Account"), raise_exception=1)
@@ -1159,37 +1219,59 @@ class SalesInvoice(SellingController):
 			return
 
 		updated_delivery_notes = []
+		billed_amounts = self.get_billed_amount_by_dn_detail()
+		dn_item_updates = {}
 
-		SalesInvoiceItem = frappe.qb.DocType("Sales Invoice Item")
-		from frappe.query_builder.functions import Coalesce, Sum
-
+		so_details = []
+		# both can write the same Delivery Note row, so flush each batch before the other starts
 		for d in self.get("items"):
 			if d.dn_detail:
-				query = (
-					frappe.qb.from_(SalesInvoiceItem)
-					.select(Coalesce(Sum(SalesInvoiceItem.amount), 0))
-					.where(SalesInvoiceItem.dn_detail == d.dn_detail)
-					.where(SalesInvoiceItem.docstatus == 1)
-				)
-
-				res = query.run()
-				billed_amt = res[0][0] if res else 0
-
-				frappe.db.set_value(
-					"Delivery Note Item",
-					d.dn_detail,
-					"billed_amt",
-					billed_amt,
-					update_modified=update_modified,
-				)
+				updated_delivery_notes += update_billed_amount_based_on_so(so_details, update_modified)
+				so_details = []
+				dn_item_updates[d.dn_detail] = {"billed_amt": billed_amounts.get(d.dn_detail, 0)}
 				updated_delivery_notes.append(d.delivery_note)
 			elif d.so_detail:
-				updated_delivery_notes += update_billed_amount_based_on_so(d.so_detail, update_modified)
+				frappe.db.bulk_update("Delivery Note Item", dn_item_updates, update_modified=update_modified)
+				dn_item_updates = {}
+				so_details.append(d.so_detail)
 
-		for dn in set(updated_delivery_notes):
+		frappe.db.bulk_update("Delivery Note Item", dn_item_updates, update_modified=update_modified)
+		updated_delivery_notes += update_billed_amount_based_on_so(so_details, update_modified)
+
+		updated_delivery_notes = set(updated_delivery_notes)
+		for dn in updated_delivery_notes:
 			frappe.get_doc("Delivery Note", dn).update_billing_percentage(update_modified=update_modified)
 
+		# Returns of all deliveries of a Sales Order row share the row's over-billed qty.
+		so_details = [d.so_detail for d in self.items if d.so_detail]
+		sibling_delivery_notes = frappe.get_all(
+			"Delivery Note Item",
+			filters={"so_detail": ("in", so_details), "docstatus": 1},
+			pluck="parent",
+			distinct=True,
+		)
+		for dn in updated_delivery_notes.union(sibling_delivery_notes):
+			update_billing_percentage_of_returns(dn, already_updated=updated_delivery_notes)
+
+	def get_billed_amount_by_dn_detail(self):
+		dn_details = [d.dn_detail for d in self.get("items") if d.dn_detail]
+		if not dn_details:
+			return {}
+
+		from frappe.query_builder.functions import Coalesce, Sum
+
+		SalesInvoiceItem = frappe.qb.DocType("Sales Invoice Item")
+		return frappe._dict(
+			frappe.qb.from_(SalesInvoiceItem)
+			.select(SalesInvoiceItem.dn_detail, Coalesce(Sum(SalesInvoiceItem.amount), 0))
+			.where(SalesInvoiceItem.dn_detail.isin(dn_details))
+			.where(SalesInvoiceItem.docstatus == 1)
+			.groupby(SalesInvoiceItem.dn_detail)
+			.run()
+		)
+
 	def on_recurring(self, reference_doc, auto_repeat_doc):
+		super().on_recurring(reference_doc, auto_repeat_doc)
 		self.set("write_off_amount", reference_doc.get("write_off_amount"))
 		self.po_no = reference_doc.po_no
 		# The payment schedule is rebuilt from the template, relative to the new posting date.
@@ -1243,26 +1325,53 @@ class SalesInvoice(SellingController):
 			"taxes": ("account_head",),
 			"payments": ("account",),
 		}
-		self.needs_repost = self.check_if_fields_updated(fields_to_check, child_tables)
-		if self.needs_repost:
+		needs_repost = self.check_if_fields_updated(fields_to_check, child_tables)
+		if needs_repost:
 			self.validate_for_repost()
 			self.repost_accounting_entries()
+
+	def counts_coupon_use(self):
+		# Returns, rate adjustments and POS consolidation do not redeem the coupon again.
+		if (
+			self.is_return
+			or self.get("is_debit_note")
+			or (self.doctype == "Sales Invoice" and self.is_consolidated)
+		):
+			return False
+
+		if not self.items or any(
+			not item.get("sales_order") or not item.get("so_detail") for item in self.items
+		):
+			return True
+
+		# Match each detail to the order that already consumed this coupon.
+		order = frappe.qb.DocType("Sales Order")
+		order_item = frappe.qb.DocType("Sales Order Item")
+		coupon_order_items = dict(
+			frappe.qb.from_(order_item)
+			.join(order)
+			.on(order.name == order_item.parent)
+			.select(order_item.name, order_item.parent)
+			.where(
+				(order_item.name.isin([item.so_detail for item in self.items]))
+				& (order.coupon_code == self.coupon_code)
+				& (order.customer == self.customer)
+				& (order.company == self.company)
+				& (order.docstatus == 1)
+			)
+			.run()
+		)
+		return any(coupon_order_items.get(item.so_detail) != item.sales_order for item in self.items)
 
 	def set_status(self, update=False, status=None, update_modified=True):
 		StatusService(self).set_status(update, status, update_modified)
 
 	@frappe.whitelist()
 	def is_subcontracted(self):
-		if not self.has_subcontracted:
+		sales_orders = [item.sales_order for item in self.items if item.sales_order]
+		if not self.has_subcontracted and sales_orders:
 			self.has_subcontracted = bool(
-				frappe.get_cached_value(
-					"Sales Order",
-					{
-						"name": ["in", [item.sales_order for item in self.items if item.sales_order]],
-						"is_subcontracted": 1,
-					},
-					"name",
-				)
+				frappe.db.exists("Sales Order", {"name": ["in", sales_orders], "is_subcontracted": 1})
 			)
 		if self.has_subcontracted:
 			self.update_stock = 0
@@ -1279,7 +1388,6 @@ def get_list_context(context=None):
 			"show_search": True,
 			"no_breadcrumbs": True,
 			"title": _("Invoices"),
-			"list_template": "templates/includes/list/list.html",
 		}
 	)
 	return list_context
@@ -1292,13 +1400,18 @@ def make_regional_gl_entries(gl_entries, doc):
 
 @frappe.whitelist()
 def get_bank_cash_account(mode_of_payment: str, company: str) -> dict:
-	return _get_bank_cash_account(mode_of_payment, company)
+	frappe.has_permission("Company", "select", company, throw=True)
+	check_mode_of_payment_permission(mode_of_payment)
+	result = _get_bank_cash_account(mode_of_payment, company)
+	frappe.has_permission("Account", "select", result["account"], throw=True)
+	return result
 
 
 @frappe.whitelist()
 def get_loyalty_programs(customer: str) -> list:
 	from .services.loyalty import get_loyalty_programs as _get
 
+	frappe.has_permission("Customer", "read", customer, throw=True)
 	return _get(customer)
 
 

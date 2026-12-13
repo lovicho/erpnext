@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 import frappe
 from frappe import _
-from frappe.desk.form.assign_to import add as add_assignment
+from frappe.desk.form.assign_to import _add as add_assignment
 from frappe.desk.form.assign_to import clear as clear_assignments
 from frappe.model.document import Document
 from frappe.share import add_docshare
@@ -54,6 +54,7 @@ class Appointment(Document):
 
 	def validate(self):
 		self.validate_appointment_with()
+		self.validate_calendar_event()
 		self.validate_status_update()
 		if self.has_value_changed("scheduled_time"):
 			self.validate_schedule()
@@ -75,6 +76,20 @@ class Appointment(Document):
 	def validate_appointment_with(self):
 		if self.appointment_with and self.appointment_with not in ("Customer", "Lead"):
 			frappe.throw(_("Appointment With must be a Customer or a Lead"))
+
+	def validate_calendar_event(self):
+		previous = self.get_doc_before_save()
+		linked_event = previous.calendar_event if previous else None
+		if not self.calendar_event or self.calendar_event == linked_event:
+			return
+
+		if self.calendar_event == self.flags.created_calendar_event:
+			return
+
+		frappe.throw(
+			_("Calendar Event is set by the appointment and cannot be set by hand."),
+			title=_("Not Allowed"),
+		)
 
 	def validate_status_update(self):
 		if not self.has_value_changed("status"):
@@ -226,7 +241,7 @@ class Appointment(Document):
 		frappe.sendmail(
 			recipients=[self.customer_email],
 			template=template,
-			args={"full_name": self.customer_name, "site_url": frappe.utils.get_url(), **args},
+			args={"full_name": self.customer_name, "site_url": get_url(allow_header_override=False), **args},
 			subject=subject,
 			**kwargs,
 		)
@@ -246,11 +261,14 @@ class Appointment(Document):
 
 	def reassign_if_agent_busy(self):
 		"""On reschedule, move the appointment to a free agent if its agent is busy at the new time."""
-		if not (self._assign and self.has_value_changed("scheduled_time")):
+		if not self.has_value_changed("scheduled_time"):
+			return
+
+		current_agents = self.get_assigned_agents()
+		if not current_agents:
 			return
 
 		busy_agents = get_busy_agents(self.scheduled_time, exclude_appointment=self.name)
-		current_agents = frappe.parse_json(self._assign)
 		if not busy_agents.intersection(current_agents):
 			return
 
@@ -340,8 +358,14 @@ class Appointment(Document):
 
 		self.party = lead.insert(ignore_permissions=True).name
 
+	def get_assigned_agents(self) -> list[str]:
+		"""Users the appointment is assigned to, read from the database.
+
+		A Desk save does not send `_assign`, and assigning an agent only updates the database."""
+		return frappe.parse_json(frappe.db.get_value(self.doctype, self.name, "_assign") or "[]")
+
 	def auto_assign(self):
-		if self._assign:
+		if self.get_assigned_agents():
 			return
 
 		if agent := self.get_free_agent(get_busy_agents(self.scheduled_time, exclude_appointment=self.name)):
@@ -359,8 +383,10 @@ class Appointment(Document):
 	def get_assignee_from_latest_opportunity(self):
 		if not self.party or not frappe.db.exists("Lead", self.party):
 			return None
+		if not frappe.has_permission("Opportunity", "read"):
+			return None
 
-		opportunities = frappe.get_all(
+		opportunities = frappe.get_list(
 			"Opportunity",
 			filters={"party_name": self.party},
 			fields=["_assign"],
@@ -374,7 +400,10 @@ class Appointment(Document):
 		if not frappe.has_permission(doc=self, user=agent):
 			add_docshare(self.doctype, self.name, agent, flags={"ignore_share_permission": True})
 
-		add_assignment({"doctype": self.doctype, "name": self.name, "assign_to": [agent]})
+		# the assigning user may be the Guest verifying a portal booking
+		add_assignment(
+			{"doctype": self.doctype, "name": self.name, "assign_to": [agent]}, ignore_permissions=True
+		)
 
 	def create_calendar_event(self):
 		if self.calendar_event:
@@ -392,20 +421,21 @@ class Appointment(Document):
 			}
 		).insert(ignore_permissions=True)
 
-		self.calendar_event = event.name
+		self.calendar_event = self.flags.created_calendar_event = event.name
 		self.save(ignore_permissions=True)
 
 	def get_event_participants(self):
 		participants = [dict(reference_doctype=self.appointment_with, reference_docname=self.party)]
 
-		if employee := _get_employee_from_user(self._assign):
-			participants.append(dict(reference_doctype="Employee", reference_docname=employee.name))
+		for agent in self.get_assigned_agents():
+			if employee := _get_employee_from_user(agent):
+				participants.append(dict(reference_doctype="Employee", reference_docname=employee.name))
 
 		return participants
 
 	def _get_verify_url(self):
 		key = self.generate_verification_key()
-		return get_url("/book_appointment/verify?" + urlencode({"key": key}))
+		return get_url("/book_appointment/verify?" + urlencode({"key": key}), allow_header_override=False)
 
 	def generate_verification_key(self):
 		# store only the hash; the raw key lives solely in the emailed link

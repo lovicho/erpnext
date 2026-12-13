@@ -194,8 +194,8 @@ frappe.ui.form.on("Production Plan", {
 
 				if (
 					frm.doc.mr_items &&
-					frm.doc.mr_items.length &&
-					!["Material Requested", "Closed"].includes(frm.doc.status)
+					frm.doc.mr_items.some((row) => flt(row.quantity) > flt(row.requested_qty)) &&
+					frm.doc.status !== "Closed"
 				) {
 					frm.add_custom_button(
 						__("Material Request"),
@@ -727,6 +727,7 @@ frappe.ui.form.on("Production Plan", {
 
 	get_sales_orders(frm) {
 		frappe.call({
+			type: "QUERY",
 			method: "get_open_sales_orders",
 			doc: frm.doc,
 			callback: function (r) {
@@ -737,6 +738,7 @@ frappe.ui.form.on("Production Plan", {
 
 	get_material_request(frm) {
 		frappe.call({
+			type: "QUERY",
 			method: "get_pending_material_requests",
 			doc: frm.doc,
 			callback: function () {
@@ -749,6 +751,7 @@ frappe.ui.form.on("Production Plan", {
 		frm.clear_table("prod_plan_references");
 
 		frappe.call({
+			type: "QUERY",
 			method: "get_items",
 			freeze: true,
 			doc: frm.doc,
@@ -784,6 +787,7 @@ frappe.ui.form.on("Production Plan", {
 		frm.dirty();
 
 		frappe.call({
+			type: "QUERY",
 			method: "get_sub_assembly_items",
 			freeze: true,
 			doc: frm.doc,
@@ -850,8 +854,8 @@ frappe.ui.form.on("Production Plan", {
 
 			dialog.show();
 
-			dialog.set_primary_action(__("Get Items"), () => {
-				let warehouses = dialog.get_values().warehouses;
+			dialog.set_primary_action(__("Get Items"), (values) => {
+				let warehouses = values.warehouses;
 				frm.events.get_items_for_material_requests(frm, warehouses);
 				dialog.hide();
 			});
@@ -861,6 +865,7 @@ frappe.ui.form.on("Production Plan", {
 	get_items_for_material_requests(frm, warehouses) {
 		frappe.call({
 			method: "erpnext.manufacturing.doctype.production_plan.production_plan.get_items_for_material_requests",
+			type: "QUERY",
 			freeze: true,
 			args: {
 				doc: frm.doc,
@@ -913,9 +918,8 @@ frappe.ui.form.on("Production Plan", {
 			fields,
 			(row) => {
 				let get_template_url =
-					"erpnext.manufacturing.doctype.production_plan.production_plan.download_raw_materials";
-				open_url_post(frappe.request.url, {
-					cmd: get_template_url,
+					"/api/method/erpnext.manufacturing.doctype.production_plan.production_plan.download_raw_materials";
+				open_url_post(get_template_url, {
 					doc: frm.doc,
 					warehouses: row.warehouses,
 				});
@@ -965,6 +969,7 @@ frappe.ui.form.on("Production Plan Item", {
 		if (row.item_code) {
 			frappe.call({
 				method: "erpnext.manufacturing.doctype.production_plan.production_plan.get_item_data",
+				type: "QUERY",
 				args: {
 					item_code: row.item_code,
 				},
@@ -983,21 +988,20 @@ frappe.ui.form.on("Material Request Plan Item", {
 		const row = locals[cdt][cdn];
 		if (row.warehouse && row.item_code && frm.doc.company) {
 			frappe.call({
-				method: "erpnext.manufacturing.doctype.production_plan.production_plan.get_bin_details",
+				method: "erpnext.manufacturing.doctype.production_plan.services.planning_queries.get_pooled_bin_details",
+				type: "QUERY",
 				args: {
 					row: row,
 					company: frm.doc.company,
 					for_warehouse: row.warehouse,
 				},
 				callback: function (r) {
-					if (r.message) {
-						let { projected_qty, actual_qty } = r.message[0];
+					let { projected_qty, actual_qty } = r.message;
 
-						frappe.model.set_value(cdt, cdn, {
-							projected_qty: projected_qty,
-							actual_qty: actual_qty,
-						});
-					}
+					frappe.model.set_value(cdt, cdn, {
+						projected_qty: projected_qty,
+						actual_qty: actual_qty,
+					});
 				},
 			});
 		}
@@ -1030,6 +1034,7 @@ frappe.ui.form.on("Production Plan Sales Order", {
 				callback(r) {
 					frappe.call({
 						method: "erpnext.manufacturing.doctype.production_plan.production_plan.get_so_details",
+						type: "QUERY",
 						args: { sales_order },
 						callback(r) {
 							const { transaction_date, customer, grand_total } = r.message;
@@ -1056,17 +1061,16 @@ frappe.ui.form.on("Production Plan Sub Assembly Item", {
 			};
 
 			frappe.call({
-				method: "erpnext.manufacturing.doctype.production_plan.production_plan.get_bin_details",
+				method: "erpnext.manufacturing.doctype.production_plan.services.planning_queries.get_pooled_bin_details",
+				type: "QUERY",
 				args: {
 					row: child_row,
 					company: frm.doc.company,
 					for_warehouse: row.fg_warehouse,
 				},
 				callback: function (r) {
-					if (r.message && r.message.length) {
-						frappe.model.set_value(cdt, cdn, "actual_qty", r.message[0].actual_qty);
-						frappe.model.set_value(cdt, cdn, "projected_qty", r.message[0].projected_qty);
-					}
+					frappe.model.set_value(cdt, cdn, "actual_qty", r.message.actual_qty);
+					frappe.model.set_value(cdt, cdn, "projected_qty", r.message.projected_qty);
 				},
 			});
 		}

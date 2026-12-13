@@ -14,22 +14,29 @@ from collections import defaultdict
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.query_builder import Case
+from frappe.query_builder import Case, Order
 from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import cint, flt, parse_json
 from pypika import functions as fn
+from pypika.terms import ExistsCriterion
 
-from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import StockReservation
+from erpnext.manufacturing.doctype.production_plan.services.reservation import hand_off_reserved_stock
+from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import (
+	StockReservation,
+	clear_reserve_stock_if_disabled,
+	get_sre_reserved_qty_details_for_voucher,
+	has_reserved_stock,
+)
 
 _SCIO_FIELDS = [
 	"item_code",
 	"name",
 	"qty as stock_qty",
+	# the produced qty already counts what was delivered
 	"produced_qty as stock_reserved_qty",
 	"delivery_warehouse as warehouse",
 	"parent as voucher_no",
 	"parenttype as voucher_type",
-	"delivered_qty",
 ]
 _SO_FIELDS = [
 	"item_code",
@@ -40,6 +47,7 @@ _SO_FIELDS = [
 	"parent as voucher_no",
 	"parenttype as voucher_type",
 	"delivered_qty",
+	"conversion_factor",
 ]
 _SERIAL_BATCH_FIELDS = [
 	"`tabSerial and Batch Entry`.`serial_no`",
@@ -81,6 +89,11 @@ class WorkOrderStockReservation:
 			title=_("Target Warehouse Reservation Error"),
 		)
 
+	def clear_reserve_stock_if_disabled(self):
+		"""Subcontracting Inward Work Orders always reserve the customer's materials."""
+		if not self.doc.subcontracting_inward_order:
+			clear_reserve_stock_if_disabled(self.doc)
+
 	def set_reserve_stock(self):
 		for row in self.doc.required_items:
 			row.reserve_stock = self.doc.reserve_stock
@@ -90,7 +103,6 @@ class WorkOrderStockReservation:
 			self.doc.reserve_stock = 1
 
 	def update_stock_reservation(self):
-		self.doc.set_qty_change()
 		reserve_stock_for_work_order(self.doc)
 		self.doc.db_set("status", self.doc.get_status())
 
@@ -100,39 +112,58 @@ class WorkOrderStockReservation:
 		# A fully-transferred entry is "Closed"; it must stay eligible here, otherwise cancelling the
 		# transfer can never reset its transferred_qty and the Store reservation is lost. Only truly
 		# cancelled entries (docstatus 2) are excluded.
-		names = frappe.get_all(
-			"Stock Reservation Entry",
-			filters={
-				"voucher_no": self.doc.name,
-				"item_code": row.item_code,
-				"voucher_detail_no": row.name,
-				"warehouse": row.source_warehouse,
-				"docstatus": 1,
-			},
-			pluck="name",
-			order_by="creation",
-		)
-		for name in names:
+		filters = {
+			"voucher_no": self.doc.name,
+			"item_code": row.item_code,
+			"voucher_detail_no": row.name,
+			"warehouse": row.source_warehouse,
+		}
+		for name in self.get_reservations_to_update(filters, "transferred_qty"):
 			transferred_qty = self._apply_transferred_qty(name, transferred_qty, row_wise_serial_batch)
+
+	def get_reservations_to_update(self, filters: dict, field: str) -> list[str]:
+		"""Submitted reservations; on a closed Work Order also the cancelled ones that still hold `field`.
+
+		Serial and batch reservations come first, so a qty one only takes what they did not match.
+		"""
+		filters, or_filters = self.get_holding_filters(filters, field)
+		return frappe.get_all(
+			"Stock Reservation Entry",
+			filters=filters,
+			or_filters=or_filters,
+			pluck="name",
+			order_by="reservation_based_on desc, creation",
+		)
+
+	def get_holding_filters(self, filters: dict, field: str) -> tuple[dict, dict | None]:
+		"""Filters for submitted reservations; on a closed Work Order also the cancelled ones that still hold `field`."""
+		if self.doc.status == "Closed":
+			return {**filters, "docstatus": ("in", [1, 2])}, {"docstatus": 1, field: (">", 0)}
+
+		return {**filters, "docstatus": 1}, None
 
 	def _apply_transferred_qty(self, name, transferred_qty, row_wise_serial_batch):
 		if transferred_qty < 0:
 			return transferred_qty
 
 		doc = frappe.get_doc("Stock Reservation Entry", name)
-		qty_to_update, transferred_qty = self._split_transferred_qty(doc, transferred_qty)
+		qty_to_update, remaining_qty = self._split_transferred_qty(doc, transferred_qty)
 		if qty_to_update < 0:
-			return transferred_qty
+			return remaining_qty
 
-		self._apply_reservation_transfer(doc, qty_to_update, row_wise_serial_batch)
-		return transferred_qty
+		if doc.docstatus == 2:
+			doc.db_set("transferred_qty", flt(qty_to_update), update_modified=False)
+			doc.release_reversed_usage("transferred_qty", row_wise_serial_batch)
+		else:
+			self._apply_reservation_transfer(doc, qty_to_update, row_wise_serial_batch)
+
+		# a serial and batch reservation keeps only what it matched
+		return flt(transferred_qty - doc.transferred_qty, doc.precision("transferred_qty"))
 
 	@staticmethod
 	def _split_transferred_qty(doc, transferred_qty):
-		if transferred_qty > flt(doc.reserved_qty - doc.consumed_qty):
-			qty_to_update = doc.reserved_qty - doc.transferred_qty
-			return qty_to_update, transferred_qty - qty_to_update
-		return transferred_qty, 0.0
+		qty_to_update = min(flt(transferred_qty), flt(doc.reserved_qty - doc.consumed_qty))
+		return qty_to_update, flt(transferred_qty) - qty_to_update
 
 	@staticmethod
 	def _apply_reservation_transfer(doc, qty_to_update, row_wise_serial_batch):
@@ -151,17 +182,14 @@ class WorkOrderStockReservation:
 	def update_consumed_qty_in_stock_reservation(self, item, consumed_qty, wip_warehouse):
 		filters = {
 			"voucher_no": self.doc.name,
-			"item_code": item.item_code,
 			"voucher_detail_no": item.name,
 			"warehouse": wip_warehouse,
-			"docstatus": 1,
 		}
 		if not self.doc.skip_transfer:
 			filters["from_voucher_no"] = ("is", "set")
 
 		row_wise_serial_batch = get_row_wise_serial_batch(self.doc.name, CONSUMPTION_PURPOSES)
-		names = frappe.get_all("Stock Reservation Entry", filters=filters, pluck="name", order_by="creation")
-		for name in names:
+		for name in self.get_reservations_to_update(filters, "consumed_qty"):
 			consumed_qty = self._apply_consumed_qty(name, consumed_qty, row_wise_serial_batch)
 
 	@staticmethod
@@ -171,16 +199,20 @@ class WorkOrderStockReservation:
 		qty_to_update = consumed_qty if consumed_qty < doc.reserved_qty else doc.reserved_qty
 		if qty_to_update >= 0:
 			doc.db_set("consumed_qty", flt(qty_to_update), update_modified=False)
-			consumed_qty -= qty_to_update
 
-		if (doc.has_batch_no or doc.has_serial_no) and doc.reservation_based_on == "Serial and Batch":
-			doc.consume_serial_batch_for_material_transfer(row_wise_serial_batch)
-			doc.db_set("consumed_qty", doc.matched_serial_batch_qty, update_modified=False)
+		if doc.docstatus == 2:
+			doc.release_reversed_usage("consumed_qty", row_wise_serial_batch)
+		else:
+			if (doc.has_batch_no or doc.has_serial_no) and doc.reservation_based_on == "Serial and Batch":
+				doc.consume_serial_batch_for_material_transfer(row_wise_serial_batch)
+				doc.db_set("consumed_qty", doc.matched_serial_batch_qty, update_modified=False)
 
-		doc.update_status()
-		doc.update_reserved_stock_in_bin()
-		doc.update_reserved_qty_in_voucher()
-		return consumed_qty
+			doc.update_status()
+			doc.update_reserved_stock_in_bin()
+			doc.update_reserved_qty_in_voucher()
+
+		# a serial and batch reservation keeps only what it matched
+		return flt(consumed_qty - doc.consumed_qty, doc.precision("consumed_qty"))
 
 	def validate_reserved_qty(self):
 		sre_details = get_sre_details(self.doc.name)
@@ -236,7 +268,7 @@ class WorkOrderStockReservation:
 			{
 				"voucher_no": self.doc.name,
 				"voucher_type": self.doc.doctype,
-				"voucher_detail_no": voucher_detail_no.get(row.item_code),
+				"voucher_detail_no": voucher_detail_no.get(row.original_item or row.item_code),
 				"item_code": row.item_code,
 				"warehouse": row.t_warehouse,
 				"stock_qty": row.transfer_qty,
@@ -253,8 +285,9 @@ class WorkOrderStockReservation:
 			return
 
 		items = frappe._dict()
+		unreserved_qty = {row.name: row.transfer_qty for row in stock_entry.items}
 		for item in item_details:
-			self._reserve_finished_good(items, item, stock_entry)
+			self._reserve_finished_good(items, item, stock_entry, unreserved_qty)
 		return items
 
 	def _finished_goods_item_details(self, stock_entry):
@@ -272,22 +305,30 @@ class WorkOrderStockReservation:
 		# Reserve the final product for the sales order.
 		return self.get_so_details()
 
-	def _reserve_finished_good(self, items, item, stock_entry):
-		qty_to_reserve = flt(item.stock_qty) - flt(item.stock_reserved_qty + item.delivered_qty)
+	def _reserve_finished_good(self, items, item, stock_entry, unreserved_qty):
+		"""Reserve the voucher row's open qty from finished goods no other row took."""
+		precision = frappe.get_precision("Stock Reservation Entry", "reserved_qty")
+		qty_to_reserve = flt(
+			flt(item.stock_qty)
+			- flt(item.stock_reserved_qty)
+			- flt(item.get("delivered_qty")) * flt(item.get("conversion_factor") or 1),
+			precision,
+		)
 		if qty_to_reserve <= 0:
 			return
 
 		warehouse = self._reservation_warehouse(item)
 		for row in stock_entry.items:
-			if not self._is_reservable_fg_row(row, item, warehouse):
+			reserved_qty = min(qty_to_reserve, unreserved_qty[row.name])
+			if reserved_qty <= 0 or not self._is_reservable_fg_row(row, item, warehouse):
 				continue
 
-			reserved_qty = min(qty_to_reserve, row.transfer_qty)
-			qty_to_reserve = qty_to_reserve - row.transfer_qty if qty_to_reserve > row.transfer_qty else 0
-			if row.item_code not in items:
-				items[row.item_code] = self._fg_reservation_row(item, row, reserved_qty, stock_entry)
+			unreserved_qty[row.name] = flt(unreserved_qty[row.name] - reserved_qty, precision)
+			qty_to_reserve = flt(qty_to_reserve - reserved_qty, precision)
+			if item.name not in items:
+				items[item.name] = self._fg_reservation_row(item, row, reserved_qty, stock_entry)
 			else:
-				items[row.item_code]["stock_qty"] += reserved_qty
+				items[item.name]["stock_qty"] += reserved_qty
 
 	@staticmethod
 	def _is_reservable_fg_row(row, item, warehouse):
@@ -398,6 +439,7 @@ class WorkOrderStockReservation:
 		return (
 			(item.item_code == self.doc.production_item)
 			& (wo.docstatus == 1)
+			& (wo.status != "Closed")
 			& (wo.production_plan == self.doc.production_plan)
 			& (IfNull(wo.production_plan_sub_assembly_item, "") != self.doc.production_plan_sub_assembly_item)
 		)
@@ -410,11 +452,11 @@ class WorkOrderStockReservation:
 		)
 
 	def get_so_details(self):
-		return frappe.get_all(
-			"Sales Order Item",
-			filters={"parent": self.doc.sales_order, "item_code": self.doc.production_item, "docstatus": 1},
-			fields=_SO_FIELDS,
-		)
+		filters = {"parent": self.doc.sales_order, "item_code": self.doc.production_item, "docstatus": 1}
+		if self.doc.sales_order_item:
+			filters["name"] = self.doc.sales_order_item
+
+		return frappe.get_all("Sales Order Item", filters=filters, fields=_SO_FIELDS, order_by="idx")
 
 	def get_voucher_details(self, stock_entry):
 		if stock_entry.purpose == "Manufacture" and self.doc.sales_order:
@@ -442,13 +484,20 @@ class WorkOrderStockReservation:
 		# any entry whose `voucher_type`/`voucher_no` is not the Work Order, leaving the finished good
 		# reserved and making the manufacture impossible to cancel (NegativeStockError).
 		cancelled = False
+		sres_by_row = {}
+		for sre in frappe.get_all(
+			"Stock Reservation Entry",
+			filters={
+				"from_voucher_no": ste_doc.name,
+				"from_voucher_detail_no": ["in", [row.name for row in ste_doc.items]],
+				"docstatus": 1,
+			},
+			fields=["name", "from_voucher_detail_no"],
+		):
+			sres_by_row.setdefault(sre.from_voucher_detail_no, []).append(sre.name)
+
 		for row in ste_doc.items:
-			sre_list = frappe.get_all(
-				"Stock Reservation Entry",
-				filters={"from_voucher_no": ste_doc.name, "from_voucher_detail_no": row.name, "docstatus": 1},
-				pluck="name",
-			)
-			for name in sre_list:
+			for name in sres_by_row.get(row.name, []):
 				frappe.get_doc("Stock Reservation Entry", name).cancel()
 				cancelled = True
 
@@ -499,6 +548,10 @@ class WorkOrderStockReservation:
 			sre.db_set("transferred_qty", qty_to_set, update_modified=False)
 			sre.update_status()
 			sre.update_reserved_stock_in_bin()
+			sre.update_reserved_qty_in_voucher()
+
+		self.doc.reload()
+		self.doc.refresh_status()
 
 	def _subcontract_transferred_qty_by_item(self):
 		"""Qty sent to subcontractors for this Work Order, keyed by (item_code, source warehouse).
@@ -586,17 +639,16 @@ def reserve_stock_for_work_order(
 
 
 def _reserve_or_transfer(sre, doc, is_transfer):
-	if doc.production_plan and is_transfer:
-		sre.transfer_reservation_entries_to(
-			doc.production_plan, from_doctype="Production Plan", to_doctype="Work Order"
-		)
+	if doc.production_plan and is_transfer and has_reserved_stock("Production Plan", doc.production_plan):
+		hand_off_reserved_stock(doc.production_plan, "Work Order", sre.items)
 	elif doc.subcontracting_inward_order and is_transfer:
+		doc.set_qty_change()
 		sre.transfer_reservation_entries_to(
 			doc.subcontracting_inward_order,
 			from_doctype="Subcontracting Inward Order",
 			to_doctype="Work Order",
 			against_fg_item=doc.subcontracting_inward_order_item,
-			qty_change=doc.qty_change,
+			qty_change=doc.get("qty_change"),
 		)
 	elif sre.make_stock_reservation_entries():
 		frappe.msgprint(_("Stock Reservation Entries Created"), alert=True)
@@ -670,7 +722,7 @@ def _consumed_qty_filter(stock_entry, stock_entry_detail, work_order, item_code)
 		(stock_entry.work_order == work_order)
 		& (stock_entry.purpose.isin(CONSUMPTION_PURPOSES))
 		& (stock_entry.docstatus == 1)
-		& (stock_entry_detail.s_warehouse.isnotnull())
+		& (IfNull(stock_entry_detail.s_warehouse, "") != "")
 		# An attributed row belongs to its original requirement, not both item codes.
 		& (fn.Coalesce(stock_entry_detail.original_item, stock_entry_detail.item_code) == item_code)
 	)
@@ -695,9 +747,24 @@ def get_reserved_qty_for_production(item_code: str, warehouse: str) -> float:
 				(wo_item.required_qty > wo_item.transferred_qty)
 				| (wo_item.required_qty > wo_item.consumed_qty)
 			)
+			& ExistsCriterion(_earlier_operation_making_item(wo, wo_item)).negate()
 		)
 	)
 	return query.run()[0][0] or 0.0
+
+
+def _earlier_operation_making_item(wo, wo_item):
+	"""An earlier operation of the Work Order that makes the row's item for the operation using it."""
+	operation = frappe.qb.DocType("Work Order Operation")
+	return (
+		frappe.qb.from_(operation)
+		.select(operation.name)
+		.where(
+			(operation.parent == wo.name)
+			& (operation.finished_good == wo_item.item_code)
+			& (operation.idx < wo_item.operation_row_id)
+		)
+	)
 
 
 def _production_reserved_qty_field(wo, wo_item):
@@ -706,7 +773,17 @@ def _production_reserved_qty_field(wo, wo_item):
 		(wo.skip_transfer == 0) & (wo_item.transferred_qty > wo_item.required_qty), 0.0
 	)
 	qty_field = qty_field.when(wo.skip_transfer == 0, wo_item.required_qty - wo_item.transferred_qty)
-	return qty_field.else_(wo_item.required_qty - wo_item.consumed_qty)
+	qty_field = qty_field.when(wo_item.consumed_qty > wo_item.required_qty, 0.0)
+	qty_field = qty_field.else_(wo_item.required_qty - wo_item.consumed_qty)
+	# what Subcontracting Orders took over is their demand, not the Work Order's, even when they
+	# send what the Work Order already transferred
+	not_subcontracted = wo_item.required_qty - wo_item.subcontracted_qty
+	return (
+		Case()
+		.when(not_subcontracted <= 0, 0.0)
+		.when(not_subcontracted < qty_field, not_subcontracted)
+		.else_(qty_field)
+	)
 
 
 def get_row_wise_serial_batch(work_order, purpose=None):
@@ -748,3 +825,112 @@ def _accumulate_serial_batch(row_wise_serial_batch, entry):
 		details.serial_nos.add(entry.serial_no)
 	if entry.batch_no:
 		details.batch_nos[entry.batch_no] += abs(entry.qty)
+
+
+def release_unused_inward_reservations(
+	scio: str, short_qty: dict[str, float], lower_voucher_qty: bool = False
+) -> None:
+	"""Give each inward order row back, up to its `short_qty`, the customer material Work Orders hold beyond their required or used qty; `lower_voucher_qty` when that material is gone for good."""
+	precision = frappe.get_precision("Stock Reservation Entry", "reserved_qty")
+	sres = get_inward_reservations(scio, list(short_qty))
+	unused_qty = get_unused_inward_qty(sres)
+	for sre in sres:
+		release_qty = flt(
+			min(
+				sre.reserved_qty - sre.used_qty,
+				unused_qty[sre.voucher_detail_no],
+				short_qty[sre.from_voucher_detail_no],
+			),
+			precision,
+		)
+		if release_qty <= 0:
+			continue
+
+		released_qty = release_inward_reservation(sre, release_qty, lower_voucher_qty)
+		unused_qty[sre.voucher_detail_no] -= released_qty
+		short_qty[sre.from_voucher_detail_no] -= released_qty
+
+
+def restore_inward_reservations(scio: str, return_qty: dict[str, float]) -> None:
+	"""Give Work Orders back, up to `return_qty` per inward order row, the customer material a return released from them."""
+	precision = frappe.get_precision("Stock Reservation Entry", "reserved_qty")
+	free_qty = get_sre_reserved_qty_details_for_voucher("Subcontracting Inward Order", scio)
+	for sre in get_inward_reservations(scio, list(return_qty)):
+		restore_qty = flt(
+			min(
+				sre.voucher_qty - sre.reserved_qty,
+				flt(free_qty.get(sre.from_voucher_detail_no)),
+				return_qty[sre.from_voucher_detail_no],
+			),
+			precision,
+		)
+		if restore_qty <= 0:
+			continue
+
+		release_inward_reservation(sre, -restore_qty)
+		free_qty[sre.from_voucher_detail_no] -= restore_qty
+		return_qty[sre.from_voucher_detail_no] -= restore_qty
+
+
+def get_unused_inward_qty(sres: list[dict]) -> dict[str, float]:
+	"""Reserved qty of each Work Order row beyond its need."""
+	sres_by_row = defaultdict(list)
+	for sre in sres:
+		sres_by_row[sre.voucher_detail_no].append(sre)
+
+	unused_qty = {}
+	for voucher_detail_no, rows in sres_by_row.items():
+		needed_qty = max(rows[0].required_qty, sum(row.used_qty for row in rows))
+		unused_qty[voucher_detail_no] = sum(row.reserved_qty for row in rows) - needed_qty
+
+	return unused_qty
+
+
+def get_inward_reservations(scio: str, scio_details: list[str]) -> list[dict]:
+	"""Qty based Work Order reservations taken from these inward order rows, newest first, locked for update."""
+	sre = frappe.qb.DocType("Stock Reservation Entry")
+	wo_item = frappe.qb.DocType("Work Order Item")
+	return (
+		frappe.qb.from_(sre)
+		.inner_join(wo_item)
+		.on(wo_item.name == sre.voucher_detail_no)
+		.select(
+			sre.name,
+			sre.voucher_detail_no,
+			sre.from_voucher_detail_no,
+			sre.reserved_qty,
+			sre.voucher_qty,
+			(sre.delivered_qty + sre.transferred_qty + sre.consumed_qty).as_("used_qty"),
+			wo_item.required_qty,
+		)
+		.where(
+			(sre.docstatus == 1)
+			& (sre.voucher_type == "Work Order")
+			& (sre.from_voucher_type == "Subcontracting Inward Order")
+			& (sre.reservation_based_on == "Qty")
+			& (sre.from_voucher_no == scio)
+			& (sre.from_voucher_detail_no.isin(scio_details))
+		)
+		.orderby(sre.creation, order=Order.desc)
+		.for_update()
+	).run(as_dict=True)
+
+
+def release_inward_reservation(sre: dict, qty: float, lower_voucher_qty: bool = False) -> float:
+	"""Lower a Work Order reservation by `qty` (raise it when negative), not below what it used, and give the change back to the inward order reservation it came from."""
+	doc = frappe.get_doc("Stock Reservation Entry", sre.name, for_update=True)
+	used_qty = doc.delivered_qty + doc.transferred_qty + doc.consumed_qty
+	reserved_qty = flt(max(doc.reserved_qty - qty, used_qty), doc.precision("reserved_qty"))
+	released_qty = doc.reserved_qty - reserved_qty
+	doc.db_set("reserved_qty", reserved_qty, update_modified=False)
+	if lower_voucher_qty:
+		doc.db_set(
+			"voucher_qty",
+			flt(doc.voucher_qty - released_qty, doc.precision("voucher_qty")),
+			update_modified=False,
+		)
+	doc.update_status()
+	doc.update_reserved_qty_in_voucher()
+	doc.update_delivered_qty_in_from_voucher_reservations()
+	doc.update_reserved_stock_in_bin()
+	return released_qty

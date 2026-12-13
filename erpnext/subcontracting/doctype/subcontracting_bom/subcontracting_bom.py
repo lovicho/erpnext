@@ -34,6 +34,7 @@ class SubcontractingBOM(Document):
 		self.validate_finished_good()
 		self.validate_finished_good_bom()
 		self.validate_service_item()
+		self.validate_quantities()
 		self.validate_is_active()
 
 	def before_save(self):
@@ -60,12 +61,18 @@ class SubcontractingBOM(Document):
 			)
 
 	def validate_finished_good_bom(self):
-		bom_item = frappe.db.get_value("BOM", self.finished_good_bom, "item")
+		bom_item, is_active, docstatus = frappe.db.get_value(
+			"BOM", self.finished_good_bom, ["item", "is_active", "docstatus"]
+		)
 		if bom_item not in get_applicable_bom_items(self.finished_good):
 			frappe.throw(
 				_("BOM {0} does not belong to Item {1}").format(
 					frappe.bold(self.finished_good_bom), frappe.bold(self.finished_good)
 				)
+			)
+		if self.is_active and (not is_active or docstatus != 1):
+			frappe.throw(
+				_("BOM {0} must be active and submitted.").format(frappe.bold(self.finished_good_bom))
 			)
 
 	def validate_service_item(self):
@@ -79,6 +86,11 @@ class SubcontractingBOM(Document):
 			frappe.throw(
 				_("Service Item {0} must be a non-stock item.").format(frappe.bold(self.service_item))
 			)
+
+	def validate_quantities(self):
+		for fieldname in ("finished_good_qty", "service_item_qty"):
+			if flt(self.get(fieldname)) <= 0:
+				frappe.throw(_("{0} must be greater than zero.").format(_(self.meta.get_label(fieldname))))
 
 	def validate_is_active(self):
 		if self.is_active:
@@ -143,6 +155,59 @@ def check_order_read_permission():
 	"""Subcontracting BOMs are looked up from Purchase and Sales Orders."""
 	if not (frappe.has_permission("Purchase Order", "read") or frappe.has_permission("Sales Order", "read")):
 		frappe.throw_permission_error()
+
+
+def sync_service_and_finished_good_qty(doc) -> None:
+	"""Keep each row's service qty and finished good qty at its Subcontracting BOM's ratio.
+	Whichever of the two changed since the last save sets the other; when both changed, both are kept."""
+	rows = [row for row in doc.items if row.fg_item and row.item_code] if doc.get("is_subcontracted") else []
+	if not rows:
+		return
+
+	boms = {
+		bom.finished_good: bom
+		for bom in frappe.get_all(
+			"Subcontracting BOM",
+			filters={"is_active": 1, "finished_good": ["in", list({row.fg_item for row in rows})]},
+			fields=LOOKUP_FIELDS,
+		)
+	}
+	before = doc.get_doc_before_save()
+	saved_rows = {row.name: row for row in before.items} if before else {}
+	for row in rows:
+		bom = boms.get(row.fg_item)
+		if not bom or row.item_code != bom.service_item:
+			continue
+
+		if not row.uom and row.qty is None:
+			row.uom = bom.service_item_uom
+		if row.uom == bom.service_item_uom:
+			sync_row_qty(row, saved_rows.get(row.name), bom)
+
+
+def sync_row_qty(row, saved_row, bom) -> None:
+	qty_sent = row.qty is not None
+	row.qty = flt(row.qty, row.precision("qty"))
+	row.fg_item_qty = flt(row.fg_item_qty, row.precision("fg_item_qty"))
+	if saved_row:
+		qty_changed = has_qty_changed(row, saved_row, "qty")
+		fg_changed = has_qty_changed(row, saved_row, "fg_item_qty") or (
+			saved_row.fg_item != row.fg_item and not qty_changed
+		)
+	else:
+		qty_changed, fg_changed = qty_sent, bool(row.fg_item_qty)
+
+	if fg_changed and not qty_changed:
+		row.qty = flt(row.fg_item_qty * bom.service_item_qty / bom.finished_good_qty, row.precision("qty"))
+	elif qty_changed and not fg_changed:
+		row.fg_item_qty = flt(
+			row.qty * bom.finished_good_qty / bom.service_item_qty, row.precision("fg_item_qty")
+		)
+
+
+def has_qty_changed(row, saved_row, fieldname: str) -> bool:
+	precision = row.precision(fieldname)
+	return flt(row.get(fieldname), precision) != flt(saved_row.get(fieldname), precision)
 
 
 @frappe.whitelist()

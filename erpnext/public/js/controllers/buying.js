@@ -75,7 +75,7 @@ erpnext.buying = {
 				if (this.frm.fields_dict.tc_name) {
 					this.frm.set_query("tc_name", function () {
 						return {
-							filters: { buying: 1 },
+							filters: { buying: 1, disabled: 0 },
 						};
 					});
 				}
@@ -168,6 +168,7 @@ erpnext.buying = {
 				if (!frappe.meta.has_field(this.frm.doc.doctype, "billing_address")) return;
 
 				frappe.call({
+					type: "GET",
 					method: "erpnext.setup.doctype.company.company.get_billing_shipping_address",
 					args: {
 						name: this.frm.doc.company,
@@ -293,6 +294,18 @@ erpnext.buying = {
 				}
 			}
 
+			project(doc, cdt, cdn) {
+				var item = frappe.get_doc(cdt, cdn);
+				if (item.project) {
+					$.each(this.frm.doc["items"] || [], function (i, other_item) {
+						if (!other_item.project) {
+							other_item.project = item.project;
+							refresh_field("project", other_item.name, other_item.parentfield);
+						}
+					});
+				}
+			}
+
 			rejected_warehouse(doc, cdt) {
 				// trigger autofill_warehouse only if parent rejected_warehouse field is triggered
 				if (["Purchase Invoice", "Purchase Receipt"].includes(cdt)) {
@@ -384,6 +397,7 @@ erpnext.buying = {
 
 				if (row.manufacturer) {
 					frappe.call({
+						type: "GET",
 						method: "erpnext.stock.doctype.item_manufacturer.item_manufacturer.get_item_manufacturer_part_no",
 						args: {
 							item_code: row.item_code,
@@ -516,6 +530,7 @@ erpnext.buying = {
 
 erpnext.buying.link_to_mrs = function (frm) {
 	frappe.call({
+		type: "QUERY",
 		method: "erpnext.buying.utils.get_linked_material_requests",
 		args: {
 			items: frm.doc.items.map((item) => item.item_code),
@@ -614,7 +629,7 @@ erpnext.buying.get_items_from_product_bundle = function (frm) {
 				default: 1,
 			},
 		],
-		primary_action_label: "Get Items",
+		primary_action_label: __("Get Items"),
 		primary_action(args) {
 			if (!args) return;
 			dialog.hide();

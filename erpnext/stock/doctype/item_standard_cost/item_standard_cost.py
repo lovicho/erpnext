@@ -9,6 +9,11 @@ from frappe.query_builder.functions import IfNull, Max
 from frappe.utils import flt, get_datetime, get_link_to_form, getdate, nowtime, today
 from frappe.utils.caching import request_cache
 
+from erpnext.accounts.default_accounts import (
+	MANUFACTURING_VARIANCE,
+	PURCHASE_PRICE_VARIANCE,
+	get_default_account,
+)
 from erpnext.stock.utils import get_valuation_method
 
 
@@ -249,6 +254,8 @@ class ItemStandardCost(Document):
 					"warehouse": row.warehouse,
 					"qty": row.actual_qty,
 					"valuation_rate": self.standard_rate,
+					# a serial or batch row is revalued over everything the warehouse holds
+					"reconcile_all_serial_batch": 1,
 				},
 			)
 
@@ -384,16 +391,11 @@ def clear_item_standard_rate_cache():
 
 
 def get_purchase_price_variance_account(item_code, company):
-	"""Resolve the Purchase Price Variance account for a Standard Cost item: the per-company
-	Item Default override if set, otherwise the Company default."""
-	account = frappe.db.get_value(
-		"Item Default",
-		{"parent": item_code, "company": company},
-		"purchase_price_variance_account",
-	)
+	"""Resolve the Purchase Price Variance account for a Standard Cost item."""
+	account = get_variance_account(item_code, company, "purchase_price_variance_account")
 
 	if not account:
-		account = frappe.get_cached_value("Company", company, "default_purchase_price_variance_account")
+		account = get_default_account(company, PURCHASE_PRICE_VARIANCE)
 
 	if not account:
 		frappe.throw(
@@ -406,17 +408,11 @@ def get_purchase_price_variance_account(item_code, company):
 
 
 def get_manufacturing_variance_account(item_code, company):
-	"""Resolve the Manufacturing Variance account for a Standard Cost item: the per-company Item Default
-	override if set, otherwise the Company default. During Manufacture/Repack this account absorbs the
-	difference between the consumed (raw material + additional) cost and the finished good's standard rate."""
-	account = frappe.db.get_value(
-		"Item Default",
-		{"parent": item_code, "company": company},
-		"manufacturing_variance_account",
-	)
+	"""Resolve the Manufacturing Variance account for a Standard Cost item."""
+	account = get_variance_account(item_code, company, "manufacturing_variance_account")
 
 	if not account:
-		account = frappe.get_cached_value("Company", company, "default_manufacturing_variance_account")
+		account = get_default_account(company, MANUFACTURING_VARIANCE)
 
 	if not account:
 		frappe.throw(
@@ -426,6 +422,20 @@ def get_manufacturing_variance_account(item_code, company):
 		)
 
 	return account
+
+
+def get_variance_account(item_code, company, fieldname):
+	from erpnext.setup.doctype.brand.brand import get_brand_defaults
+	from erpnext.setup.doctype.item_group.item_group import get_item_group_defaults
+	from erpnext.stock.doctype.item.item import get_item_defaults
+
+	for defaults in (
+		get_item_defaults(item_code, company),
+		get_item_group_defaults(item_code, company),
+		get_brand_defaults(item_code, company),
+	):
+		if account := defaults.get(fieldname):
+			return account
 
 
 @frappe.whitelist()
